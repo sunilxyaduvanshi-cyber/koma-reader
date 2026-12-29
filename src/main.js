@@ -47,7 +47,8 @@ const state = {
 
   // Feature modes
   bubbleZoomMode: false, // Google Play Books-style speech bubble stepping mode
-  bubbleZoomOpen: false, // Whether the loupe card is currently popped out
+  bubbleZoomOpen: false, // Whether the popped-out bubble is currently expanded
+  bubbleExtraZoom: false, // Double-tap extra zoom toggle like Play Books
   activeBubbleIdx: -1,
   customLoupeBox: null, // Manual double-click loupe target { x, y, w, h }
   detectedBubbles: [],
@@ -619,7 +620,7 @@ function renderReaderShell() {
     renderBubbleLoupe();
   });
 
-  // Touch swipe navigation
+  // Touch swipe navigation (horizontal page turn + Play Books vertical swipe up/down for Bubble Zoom)
   stage.addEventListener('touchstart', (e) => {
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
@@ -627,11 +628,37 @@ function renderReaderShell() {
   stage.addEventListener('touchend', (e) => {
     const dx = e.changedTouches[0].clientX - touchStartX;
     const dy = e.changedTouches[0].clientY - touchStartY;
+    if (state.bubbleZoomOpen && !state.customLoupeBox && Math.abs(dy) > 48 && Math.abs(dx) < 60) {
+      dy < 0 ? stepBubble(1) : stepBubble(-1);
+      return;
+    }
     if (Math.abs(dx) > 54 && Math.abs(dy) < 60 && state.layoutMode !== 'scroll') {
       if (dx < 0) state.direction === 'rtl' ? stepBackward() : stepForward();
       else state.direction === 'rtl' ? stepForward() : stepBackward();
     }
   }, { passive: true });
+
+  // Clicking popped-out bubble advances to next bubble; double-click toggles extra zoom (Google Play Books style!)
+  const bubbleCardEl = document.getElementById('bubble-zoom-card');
+  let bubbleTapTimer = null;
+  bubbleCardEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.customLoupeBox) {
+      closeBubbleLoupe();
+      return;
+    }
+    if (bubbleTapTimer) {
+      clearTimeout(bubbleTapTimer);
+      bubbleTapTimer = null;
+      state.bubbleExtraZoom = !state.bubbleExtraZoom;
+      renderBubbleLoupe();
+      return;
+    }
+    bubbleTapTimer = setTimeout(() => {
+      bubbleTapTimer = null;
+      stepBubble(1);
+    }, 210);
+  });
 
   // Reveal HUD on mouse move near top/bottom edges
   const rv = document.getElementById('reader-view');
@@ -809,25 +836,33 @@ function renderOverlays() {
   });
 }
 
-// ==================== GOOGLE PLAY BOOKS–STYLE BUBBLE ZOOM LOUPE ====================
+// ==================== GOOGLE PLAY BOOKS–STYLE IN-PLACE BUBBLE ZOOM ====================
 function toggleBubbleZoomMode() {
   if (state.layoutMode === 'scroll') {
     state.layoutMode = 'single';
     loadCurrentPage();
   }
   state.bubbleZoomMode = !state.bubbleZoomMode;
+  state.bubbleExtraZoom = false;
   document.getElementById('btn-bubble-mode')?.classList.toggle('active', state.bubbleZoomMode);
 
   if (state.bubbleZoomMode) {
+    state.panelMode = false;
+    document.getElementById('btn-panel-mode')?.classList.remove('active');
+    resetPanelTransform();
+
     if (state.detectedBubbles.length > 0) {
       state.activeBubbleIdx = 0;
       state.customLoupeBox = null;
       state.bubbleZoomOpen = true;
+      // Gently hide top/bottom chrome so the full comic page breathes like Play Books
+      state.hudVisible = false;
+      document.getElementById('reader-view')?.classList.add('hud-hidden');
       renderBubbleLoupe();
       renderOverlays();
-      showToast(`Bubble Zoom ON — ${state.detectedBubbles.length} bubbles detected`);
+      showToast(`Bubble Zoom ON — ${state.detectedBubbles.length} bubbles & captions`);
     } else {
-      showToast('No speech bubbles auto-detected on this page. Turn page or double-click anywhere to magnify.');
+      showToast('No speech bubbles auto-detected on this page. Double-click anywhere to magnify.');
     }
   } else {
     closeBubbleLoupe();
@@ -837,6 +872,7 @@ function toggleBubbleZoomMode() {
 
 function closeBubbleLoupe() {
   state.bubbleZoomOpen = false;
+  state.bubbleExtraZoom = false;
   state.customLoupeBox = null;
   renderBubbleLoupe();
   renderOverlays();
@@ -852,6 +888,7 @@ function stepBubble(delta) {
   if (next >= count) {
     if (state.pageIndex < state.activeBook.pageCount - 1) {
       state.activeBubbleIdx = 0;
+      state.bubbleExtraZoom = false;
       goToPage(state.pageIndex + 1);
     } else {
       closeBubbleLoupe();
@@ -862,11 +899,13 @@ function stepBubble(delta) {
   if (next < 0) {
     if (state.pageIndex > 0) {
       state.activeBubbleIdx = 0;
+      state.bubbleExtraZoom = false;
       goToPage(state.pageIndex - 1);
     }
     return;
   }
   state.customLoupeBox = null;
+  state.bubbleExtraZoom = false;
   state.activeBubbleIdx = next;
   state.bubbleZoomOpen = true;
   renderOverlays();
@@ -886,31 +925,30 @@ function renderBubbleLoupe() {
   const box = state.customLoupeBox || (state.activeBubbleIdx >= 0 ? state.detectedBubbles[state.activeBubbleIdx] : null);
   if (!state.bubbleZoomOpen || !box || !img || !img.naturalWidth) {
     backdrop.classList.remove('open');
-    card.classList.remove('open');
+    card.classList.remove('open', 'is-manual');
     badge.classList.add('hidden');
     return;
   }
 
-  // Crop box with subtle breathing padding around the bubble outline
+  const isManual = !!state.customLoupeBox;
   const natW = img.naturalWidth;
   const natH = img.naturalHeight;
-  const padX = box.w * 0.08;
-  const padY = box.h * 0.08;
-  const sx = Math.max(0, (box.x - padX) * natW);
-  const sy = Math.max(0, (box.y - padY) * natH);
-  const sw = Math.min(natW - sx, (box.w + padX * 2) * natW);
-  const sh = Math.min(natH - sy, (box.h + padY * 2) * natH);
 
-  // Compute displayed screen size & keep clamped cleanly inside viewport
+  const sx = Math.max(0, box.x * natW);
+  const sy = Math.max(0, box.y * natH);
+  const sw = Math.min(natW - sx, box.w * natW);
+  const sh = Math.min(natH - sy, box.h * natH);
+
+  // Scale bubble cleanly right OUT of its actual position on the full comic page
   const imgRect = img.getBoundingClientRect();
   const baseDispW = box.w * imgRect.width;
-  const baseDispH = box.h * imgRect.height;
+  const zoomFactor = state.bubbleScale + (state.bubbleExtraZoom ? 0.55 : 0);
 
-  const maxCardW = Math.min(window.innerWidth * 0.88, 620);
-  const maxCardH = Math.min(window.innerHeight * 0.68, 460);
-  const minCardW = Math.min(window.innerWidth * 0.72, 260);
+  const maxCardW = Math.min(window.innerWidth * 0.86, 540);
+  const maxCardH = Math.min(window.innerHeight * 0.62, 420);
+  const minCardW = Math.min(window.innerWidth * 0.62, 230);
 
-  let targetW = Math.max(minCardW, baseDispW * state.bubbleScale);
+  let targetW = Math.max(minCardW, baseDispW * zoomFactor);
   let targetH = targetW * (sh / Math.max(sw, 1));
   if (targetW > maxCardW) {
     targetW = maxCardW;
@@ -921,12 +959,12 @@ function renderBubbleLoupe() {
     targetW = targetH * (sw / Math.max(sh, 1));
   }
 
-  // Anchor near the bubble center (Play Books floating callout feel), clamped to viewport
+  // Anchor directly over the bubble's real coordinates on the page, softly clamped inside screen
   const rawCenterX = imgRect.left + (box.x + box.w / 2) * imgRect.width;
   const rawCenterY = imgRect.top + (box.y + box.h / 2) * imgRect.height;
-  const marginX = targetW / 2 + 16;
-  const marginTop = targetH / 2 + 64;
-  const marginBottom = targetH / 2 + 100;
+  const marginX = targetW / 2 + 14;
+  const marginTop = targetH / 2 + 18;
+  const marginBottom = targetH / 2 + 24;
 
   const clampedX = Math.max(marginX, Math.min(window.innerWidth - marginX, rawCenterX));
   const clampedY = Math.max(marginTop, Math.min(window.innerHeight - marginBottom, rawCenterY));
@@ -935,12 +973,22 @@ function renderBubbleLoupe() {
   canvas.width = Math.round(targetW * dpr);
   canvas.height = Math.round(targetH * dpr);
   const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Draw crisp zoomed comic bubble region
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
+  // Apply REAL comic bubble silhouette mask so NO surrounding artwork / red canyon leaks!
+  if (!isManual && box.maskCanvas) {
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(box.maskCanvas, 0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  card.classList.toggle('is-manual', isManual);
   card.style.width = `${Math.round(targetW)}px`;
   card.style.height = `${Math.round(targetH)}px`;
   card.style.left = `${Math.round(clampedX)}px`;
@@ -950,10 +998,10 @@ function renderBubbleLoupe() {
   card.classList.add('open');
   badge.classList.remove('hidden');
 
-  if (state.customLoupeBox) {
-    counter.innerHTML = `Magnifier <span class="mono">${state.bubbleScale.toFixed(1)}×</span>`;
+  if (isManual) {
+    counter.innerHTML = `<span class="mono">${zoomFactor.toFixed(1)}×</span>`;
   } else {
-    counter.innerHTML = `Bubble <span class="mono">${state.activeBubbleIdx + 1} / ${state.detectedBubbles.length}</span>`;
+    counter.innerHTML = `<span class="mono">${state.activeBubbleIdx + 1} / ${state.detectedBubbles.length}</span>`;
   }
 }
 
